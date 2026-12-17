@@ -7,6 +7,8 @@ export type FormatString =
   | "rawHtml"
   | "links"
   | "images"
+  | "emails"
+  | "phoneNumbers"
   | "screenshot"
   | "summary"
   | "changeTracking"
@@ -35,11 +37,24 @@ export interface JsonFormat extends Format {
   checkPromptInjection?: boolean;
 }
 
+export type ScreenshotImageFormat = "png" | "jpeg" | "webp";
+
+export interface ScreenshotClip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface ScreenshotFormat {
   type: "screenshot";
   fullPage?: boolean;
   quality?: number;
   viewport?: Viewport | { width: number; height: number };
+  selector?: string;
+  clip?: ScreenshotClip;
+  format?: ScreenshotImageFormat;
+  settleAnimations?: boolean;
 }
 
 export interface ChangeTrackingFormat extends Format {
@@ -96,6 +111,56 @@ export interface NetworkResponse {
   encoding: "utf8" | "base64";
 }
 
+export interface LinksFormat {
+  type: "links";
+  includeText?: boolean;
+}
+
+export interface LinkWithText {
+  url: string;
+  text: string;
+}
+
+export interface EmailsFormat {
+  type: "emails";
+}
+
+export interface PhoneNumbersFormat {
+  type: "phoneNumbers";
+}
+
+export interface ParseRuleObject {
+  selector: string;
+  type?: "item" | "list";
+  output?: "text" | "html" | `@${string}` | ParseRules;
+}
+
+export type ParseRule = string | ParseRuleObject;
+
+export type ParseRules = {
+  [key: string]: ParseRule;
+};
+
+export type ParsedValue =
+  | string
+  | null
+  | ParsedValue[]
+  | { [key: string]: ParsedValue };
+
+export type ParsedResult = {
+  [key: string]: ParsedValue;
+};
+
+/**
+ * Deterministic CSS-rule extraction format (`{ type: "parse", rules }`).
+ * Distinct from the `/v2/parse` file-upload endpoint types (`ParseFormatString`,
+ * `ParseFormatOption`, `ParseFormatInfo`).
+ */
+export interface ParseFormat {
+  type: "parse";
+  rules: ParseRules;
+}
+
 export interface HighlightsFormat {
   type: "highlights";
   query: string;
@@ -111,6 +176,10 @@ export interface QueryFormat {
 export type FormatOption =
   | FormatString
   | Format
+  | LinksFormat
+  | EmailsFormat
+  | PhoneNumbersFormat
+  | ParseFormat
   | JsonFormat
   | ChangeTrackingFormat
   | ScreenshotFormat
@@ -128,12 +197,12 @@ export type ParseFormatString = Exclude<
   "screenshot" | "changeTracking" | "branding" | "audio" | "video"
 >;
 
-export interface ParseFormat {
-  type: ParseFormatString;
-}
-
 export type ParseFormatOption =
   | ParseFormatString
+  | { type: ParseFormatString }
+  | LinksFormat
+  | EmailsFormat
+  | PhoneNumbersFormat
   | ParseFormat
   | JsonFormat
   | AttributesFormat
@@ -157,6 +226,10 @@ export interface ScreenshotAction {
   fullPage?: boolean;
   quality?: number;
   viewport?: Viewport | { width: number; height: number };
+  selector?: string;
+  clip?: ScreenshotClip;
+  format?: ScreenshotImageFormat;
+  settleAnimations?: boolean;
 }
 
 export interface ClickAction {
@@ -509,6 +582,7 @@ export interface BrandingProfile {
       h1?: string;
       h2?: string;
       h3?: string;
+      h4?: string;
       body?: string;
       small?: string;
       [key: string]: string | undefined;
@@ -555,7 +629,52 @@ export interface BrandingProfile {
       borderRadius?: string;
       [key: string]: string | undefined;
     };
+    card?: {
+      background?: string;
+      textColor?: string;
+      borderColor?: string;
+      borderWidth?: string;
+      borderRadius?: string;
+      borderRadiusCorners?: {
+        topLeft?: string;
+        topRight?: string;
+        bottomRight?: string;
+        bottomLeft?: string;
+      };
+      padding?: string;
+      shadow?: string;
+      [key: string]: unknown;
+    };
     [key: string]: unknown;
+  };
+  shadows?: {
+    sm?: string;
+    md?: string;
+    lg?: string;
+    xl?: string;
+    inner?: string;
+    [key: string]: string | undefined;
+  };
+  logos?: Array<{
+    url: string;
+    type: "logo" | "icon";
+    theme?: "light" | "dark" | "unknown";
+    width?: number;
+    height?: number;
+    alt?: string;
+    href?: string;
+  }>;
+  socials?: Record<string, string>;
+  links?: {
+    pricing?: string;
+    careers?: string;
+    blog?: string;
+    contact?: string;
+    privacy?: string;
+    terms?: string;
+    docs?: string;
+    about?: string;
+    [key: string]: string | undefined;
   };
   icons?: {
     style?: string;
@@ -777,10 +896,14 @@ export interface Document {
   html?: string;
   rawHtml?: string;
   json?: unknown;
+  parsed?: ParsedResult;
   summary?: string;
   metadata?: DocumentMetadata;
   links?: string[];
+  linksWithText?: LinkWithText[];
   images?: string[];
+  emails?: string[];
+  phoneNumbers?: string[];
   screenshot?: string;
   audio?: string;
   video?: string;
