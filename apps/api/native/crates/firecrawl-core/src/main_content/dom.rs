@@ -48,7 +48,12 @@ pub const FLAG_ATTR_FOOTER_HARD: u64 = 1 << 35;
 pub const FLAG_ATTR_SIDEBAR_RELATED: u64 = 1 << 36;
 pub const FLAG_ATTR_READ_POS: u64 = 1 << 37;
 pub const FLAG_ATTR_READ_NEG: u64 = 1 << 38;
-pub const FLAG_HAS_DIRECT_IMG: u64 = 1 << 39;
+pub const FLAG_FRAGMENT_HREF: u64 = 1 << 40;
+pub const FLAG_TW_STICKY_FIXED: u64 = 1 << 41;
+pub const FLAG_IS_BUTTON_ACCORDION_BADGE: u64 = 1 << 42;
+pub const FLAG_SUB_FRAG_LINK: u64 = 1 << 43;
+pub const FLAG_SUB_NON_FRAG_LINK: u64 = 1 << 44;
+pub const FLAG_HAS_BADGE_CLASS: u64 = 1 << 45;
 
 struct AttrMatcher {
   ac: AhoCorasick,
@@ -1360,6 +1365,69 @@ struct CssCollector<'a> {
 }
 
 #[inline]
+fn is_accordion_or_badge_token(b: &[u8]) -> bool {
+  if b.len() < 3 || b.len() > 48 {
+    return false;
+  }
+  let mut buf = [0u8; 48];
+  for (dst, &src) in buf.iter_mut().zip(b.iter()) {
+    *dst = src.to_ascii_lowercase();
+  }
+  let s = std::str::from_utf8(&buf[..b.len()]).unwrap_or("");
+  s.contains("accordion")
+    || s.contains("faq")
+    || s.contains("disclosure")
+    || s.contains("badge")
+    || s.contains("pill")
+    || s.contains("chip")
+    || s.contains("license")
+    || s.contains("topic")
+}
+
+#[inline]
+fn classify_layout_and_badge_classes(val_str: &str) -> u64 {
+  let mut flags = 0u64;
+  let mut has_edge_pin = false;
+  let mut has_high_z = false;
+  for tok in val_str.split_ascii_whitespace() {
+    let bare = tok.rsplit_once(':').map_or(tok, |(_, r)| r);
+    let lb = bare.as_bytes();
+    if lb.len() < 3 {
+      continue;
+    }
+    match bare {
+      "sticky" | "fixed" | "sticky-top" | "fixed-top" | "fixed-bottom" | "position-sticky"
+      | "position-fixed" | "is-sticky" | "is-fixed" => {
+        flags |= FLAG_TW_STICKY_FIXED;
+      }
+      "top-0" | "bottom-0" | "inset-x-0" | "inset-0" => {
+        has_edge_pin = true;
+      }
+      "z-30" | "z-40" | "z-50" => {
+        has_high_z = true;
+      }
+      _ => {
+        if bare
+          .strip_prefix("z-[")
+          .and_then(|s| s.strip_suffix(']'))
+          .and_then(|inner| inner.parse::<i32>().ok())
+          .is_some_and(|z| z >= 30)
+        {
+          has_high_z = true;
+        }
+      }
+    }
+    if is_accordion_or_badge_token(lb) {
+      flags |= FLAG_HAS_BADGE_CLASS;
+    }
+  }
+  if has_edge_pin && has_high_z {
+    flags |= FLAG_TW_STICKY_FIXED;
+  }
+  flags
+}
+
+#[inline]
 fn is_responsive_show_token(tok: &str) -> bool {
   let bytes = tok.as_bytes();
   if bytes.len() < 6 {
@@ -1533,6 +1601,7 @@ fn parse_attrs_zero_alloc<'a>(
               }
             }
           }
+          tw_flags |= classify_layout_and_badge_classes(val_str);
           if has_tw_hidden && !has_tw_resp_show {
             tw_flags |= FLAG_CSS_CLASS_HIDDEN;
           }
@@ -1582,6 +1651,7 @@ fn parse_attrs_zero_alloc<'a>(
               }
             }
           }
+          res.flags |= classify_layout_and_badge_classes(val_str);
           if has_tw_hidden {
             if !has_tw_resp_show {
               res.flags |= FLAG_CSS_CLASS_HIDDEN;
@@ -1617,8 +1687,12 @@ fn parse_attrs_zero_alloc<'a>(
         }
       }
       (b'h', 4) if eq_ci(key_bytes, b"href") => {
-        if !val_str.trim().is_empty() {
+        let href = val_str.trim();
+        if !href.is_empty() {
           res.flags |= FLAG_HAS_HREF;
+          if is_fragment_href(href) {
+            res.flags |= FLAG_FRAGMENT_HREF;
+          }
         }
       }
       (b'h', 6) if eq_ci(key_bytes, b"hidden") => {
@@ -1709,7 +1783,20 @@ fn parse_attrs_zero_alloc<'a>(
         }
       }
       (b'a', 13) if eq_ci(key_bytes, b"aria-expanded") => {
-        res.flags |= FLAG_ARIA_POPUP_EXP;
+        res.flags |= FLAG_ARIA_POPUP_EXP | FLAG_IS_BUTTON_ACCORDION_BADGE;
+      }
+      (b'a', 13) if eq_ci(key_bytes, b"aria-controls") => {
+        res.flags |= FLAG_IS_BUTTON_ACCORDION_BADGE;
+      }
+      (b'd', _)
+        if key_bytes.len() >= 8
+          && (eq_ci(key_bytes, b"data-license")
+            || eq_ci(key_bytes, b"data-meta")
+            || eq_ci(key_bytes, b"data-tag")
+            || eq_ci(key_bytes, b"data-value")
+            || eq_ci(key_bytes, b"data-badge")) =>
+      {
+        res.flags |= FLAG_IS_BUTTON_ACCORDION_BADGE;
       }
       (b'a', 13) if eq_ci(key_bytes, b"aria-selected") => {
         if eq_ci(val_str.trim().as_bytes(), b"false") {
@@ -1738,8 +1825,11 @@ fn parse_attrs_zero_alloc<'a>(
       _ => {}
     }
   }
-  if is_tabpanel && aria_selected_false {
-    res.flags |= FLAG_COLLAPSED_TAB;
+  if is_tabpanel {
+    res.flags &= !FLAG_ARIA_HIDDEN;
+    if aria_selected_false {
+      res.flags |= FLAG_COLLAPSED_TAB;
+    }
   }
   if (res.flags & FLAG_ATTR_SIDEBAR_LAYOUT_MOD) != 0
     && (res.flags & (FLAG_ATTR_MODAL_COOKIE | FLAG_ATTR_CAROUSEL_RECIRC | FLAG_ATTR_FOOTER_HARD))
@@ -2250,7 +2340,6 @@ pub fn parse_html(html: &str) -> ArenaDom {
       } else if tlow == b"img" {
         b.nodes[parent as usize].sub_img_count =
           b.nodes[parent as usize].sub_img_count.saturating_add(1);
-        b.nodes[parent as usize].flags |= FLAG_HAS_DIRECT_IMG;
       } else if tlow == b"input" {
         let pa = parse_attrs_zero_alloc(
           &html[t_end..attr_end],
@@ -2490,6 +2579,29 @@ pub(super) fn count_text_stats(txt: &str) -> TextStats {
   st
 }
 
+fn is_fragment_href(href: &str) -> bool {
+  let b = href.as_bytes();
+  b.first() == Some(&b'#')
+    || (b.len() >= 5 && b[..5] == *b"&#35;")
+    || (b.len() >= 6 && b[..2] == *b"&#" && b[2].eq_ignore_ascii_case(&b'x') && b[3..6] == *b"23;")
+    || (b.len() >= 5 && eq_ci(&b[..5], b"&num;"))
+}
+
+pub(crate) fn has_heading_ancestor(dom: &ArenaDom, id: u32) -> bool {
+  let mut cur = dom.nodes[id as usize].parent;
+  while cur != NO_NODE {
+    let p = &dom.nodes[cur as usize];
+    if p.tag.is_heading() {
+      return true;
+    }
+    if p.tag.is_block() {
+      return false;
+    }
+    cur = p.parent;
+  }
+  false
+}
+
 fn compute_subtree_stats(dom: &mut ArenaDom) {
   let n = dom.nodes.len();
   for id in (0..n).rev() {
@@ -2510,6 +2622,9 @@ fn compute_subtree_stats(dom: &mut ArenaDom) {
       node.sub_copy_sym = st.copy_sym;
       node.struct_sig = tag as u64;
     } else if dom.nodes[id].first_child == NO_NODE {
+      let is_heading_fragment = tag == TagId::A
+        && (dom.nodes[id].flags & FLAG_FRAGMENT_HREF) != 0
+        && has_heading_ancestor(dom, id as u32);
       let node = &mut dom.nodes[id];
       node.sub_p_count = u16::from(tag == TagId::P);
       node.sub_h1_count = u16::from(tag == TagId::H1);
@@ -2520,11 +2635,18 @@ fn compute_subtree_stats(dom: &mut ArenaDom) {
       node.sub_form_ctrl_count = node
         .sub_form_ctrl_count
         .saturating_add(u16::from(matches!(tag, TagId::Button | TagId::Label)));
-      if tag == TagId::A && (node.flags & FLAG_HAS_HREF) != 0 {
+      if tag == TagId::A && (node.flags & FLAG_HAS_HREF) != 0 && !is_heading_fragment {
         node.sub_link_count = 1;
       }
       if tag == TagId::Time {
         node.flags |= FLAG_HAS_TIME;
+      }
+      if tag == TagId::A && (node.flags & FLAG_HAS_HREF) != 0 {
+        if (node.flags & FLAG_FRAGMENT_HREF) != 0 {
+          node.flags |= FLAG_SUB_FRAG_LINK;
+        } else {
+          node.flags |= FLAG_SUB_NON_FRAG_LINK;
+        }
       }
       node.struct_sig = (tag as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ node.class_hash;
     } else {
@@ -2554,6 +2676,12 @@ fn compute_subtree_stats(dom: &mut ArenaDom) {
       let mut sub_copy_sym = 0u8;
       let mut has_block_child = false;
       let mut has_time = tag == TagId::Time;
+      let mut sub_frag_link = tag == TagId::A
+        && (dom.nodes[id].flags & FLAG_HAS_HREF) != 0
+        && (dom.nodes[id].flags & FLAG_FRAGMENT_HREF) != 0;
+      let mut sub_non_frag_link = tag == TagId::A
+        && (dom.nodes[id].flags & FLAG_HAS_HREF) != 0
+        && (dom.nodes[id].flags & FLAG_FRAGMENT_HREF) == 0;
 
       let mut sig: u64 = (tag as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ dom.nodes[id].class_hash;
       let mut child_tag_cnt = 0u32;
@@ -2588,6 +2716,12 @@ fn compute_subtree_stats(dom: &mut ArenaDom) {
         if (c.flags & FLAG_HAS_TIME) != 0 || c.tag == TagId::Time {
           has_time = true;
         }
+        if (c.flags & FLAG_SUB_FRAG_LINK) != 0 {
+          sub_frag_link = true;
+        }
+        if (c.flags & FLAG_SUB_NON_FRAG_LINK) != 0 {
+          sub_non_frag_link = true;
+        }
 
         if c.tag.is_block() || c.has_block_child {
           if c.sub_chars > 0 || c.sub_img_count > 0 {
@@ -2611,10 +2745,14 @@ fn compute_subtree_stats(dom: &mut ArenaDom) {
         sub_p_chars = sub_chars;
       }
       if tag == TagId::A && (dom.nodes[id].flags & FLAG_HAS_HREF) != 0 {
-        sub_link_chars = sub_chars;
-        sub_link_count = sub_link_count.max(1);
-        if sub_heading_count > 0 {
-          has_linked_heading = true;
+        let is_heading_fragment = (dom.nodes[id].flags & FLAG_FRAGMENT_HREF) != 0
+          && (sub_heading_count > 0 || has_heading_ancestor(dom, id as u32));
+        if !is_heading_fragment {
+          sub_link_chars = sub_chars;
+          sub_link_count = sub_link_count.max(1);
+          if sub_heading_count > 0 {
+            has_linked_heading = true;
+          }
         }
       }
       if tag.is_heading() && sub_chars > 0 && sub_link_chars.saturating_mul(2) >= sub_chars {
@@ -2650,6 +2788,12 @@ fn compute_subtree_stats(dom: &mut ArenaDom) {
       }
       if has_linked_heading {
         node.flags |= FLAG_HAS_LINKED_HEADING;
+      }
+      if sub_frag_link {
+        node.flags |= FLAG_SUB_FRAG_LINK;
+      }
+      if sub_non_frag_link {
+        node.flags |= FLAG_SUB_NON_FRAG_LINK;
       }
     }
   }
